@@ -7,6 +7,7 @@ enum ScreenshotOutput {
     case copied(CGImage)
     case copiedPNG(URL)
     case saved(URL)
+    case pinned(CGImage)
 }
 
 enum ScreenshotFileFormat: CaseIterable {

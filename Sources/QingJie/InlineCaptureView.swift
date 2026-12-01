@@ -17,13 +17,16 @@ final class InlineCaptureView: NSView {
     private var resizingHandle: RectResizeHandle?
     var onFinish: (() -> Void)?
     var onExport: ((ScreenshotOutput) -> Void)?
+    var onPin: ((CGImage, CGRect) -> Void)?
     var onCancel: (() -> Void)?
     var onReselect: (() -> Void)?
     var onSavePanelChange: ((Bool) -> Void)?
     private let saver = ScreenshotSaver()
     private var saving = false
     private let onStartScrolling: ((CGRect, CGRect, CGImage) throws -> Void)?
-    private var toolbar: NSView!
+    private(set) var toolbar: NSView!
+    private var manualToolbarOrigin: CGPoint?
+    private var toolbarDragOrigin: CGPoint?
     private var textBox: NSScrollView?
     private var textView: CaptureTextView?
     private var changes: AnyCancellable?
@@ -38,7 +41,7 @@ final class InlineCaptureView: NSView {
         self.captureAppearance = appearance
         model = EditorModel(image: crop); model.tool = .rectangle
         model.captureSelection = selection
-        model.message = "拖动四角调整大小，边线移动选区 · 触碰标注即可拖动 · Enter 复制 · ⌘S 另存为"
+        model.message = "拖动四角调整大小，边线移动选区 · 触碰标注即可拖动 · 双击或 Enter 复制 · ⌘S 另存为"
         canvas = AnnotationCanvas(model: model)
         super.init(frame: CGRect(origin: .zero, size: size))
         canvas.drawsBackdrop = false; addSubview(canvas)
@@ -54,12 +57,16 @@ final class InlineCaptureView: NSView {
         canvas.onCursorUpdate = { [weak self] in self?.mouseMoved(with: $0) }
         canvas.onInteractionBegan = { [weak self] in self?.commitText() }
         canvas.onTextRequested = { [weak self] point in self?.beginText(at: point) }
+        canvas.onDoubleClick = { [weak self] in self?.complete() }
         toolbar = NSHostingView(rootView: CaptureToolbar(model: model, supportsScrolling: onStartScrolling != nil,
                                                         startScrolling: { [weak self] in self?.startScrolling() }, finish: { [weak self] in self?.complete() },
                                                         save: { [weak self] in self?.saveAs() },
+                                                        pin: { [weak self] in self?.pin() },
                                                         cancel: { [weak self] in self?.onCancel?() },
                                                         reselect: { [weak self] in self?.onReselect?() },
-                                                        commitText: { [weak self] in self?.commitText() }))
+                                                        commitText: { [weak self] in self?.commitText() },
+                                                        dragToolbar: { [weak self] in self?.dragToolbar(by: $0) },
+                                                        endToolbarDrag: { [weak self] in self?.endToolbarDrag() }))
         addSubview(toolbar)
         changes = model.objectWillChange.sink { [weak self] in
             guard let self, !refreshScheduled else { return }
@@ -78,9 +85,9 @@ final class InlineCaptureView: NSView {
         model.add(Mark(tool: .rectangle, start: .zero, end: CGPoint(x: 100, y: 100), color: .red, width: 4))
         model.add(Mark(tool: .arrow, start: .zero, end: CGPoint(x: 100, y: 100), color: .red, width: 4))
         model.undo(); model.tool = tool; model.showingText = tool == .text
-        model.message = "拖动四角调整大小，边线移动选区 · 触碰标注即可拖动 · Enter 复制 · ⌘S 另存为"
+        model.message = "拖动四角调整大小，边线移动选区 · 触碰标注即可拖动 · 双击或 Enter 复制 · ⌘S 另存为"
         let view = NSHostingView(rootView: CaptureToolbar(model: model, supportsScrolling: true, startScrolling: {}, finish: {},
-                                                         save: {}, cancel: {}, reselect: {}, commitText: {}))
+                                                         save: {}, pin: {}, cancel: {}, reselect: {}, commitText: {}, dragToolbar: { _ in }, endToolbarDrag: {}))
         let window = NSWindow(contentRect: CGRect(origin: .zero, size: toolbarSize), styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false; window.contentView = view; view.layoutSubtreeIfNeeded()
         defer { window.close() }
@@ -94,9 +101,19 @@ final class InlineCaptureView: NSView {
         canvas.layer?.cornerRadius = captureAppearance.roundedCorners ? min(captureAppearance.cornerRadius, min(selection.width, selection.height) / 2) : 0
         resizeHandles.frame = bounds; resizeHandles.selection = selection
         resizeHandles.enabled = !saving && !model.isSamplingColor
-        toolbar.frame = CaptureGeometry.toolbarFrame(selection: selection, bounds: bounds.size, size: Self.toolbarSize)
+        toolbar.frame = CaptureGeometry.toolbarFrame(selection: selection, bounds: bounds.size, size: Self.toolbarSize,
+                                                      preferredOrigin: manualToolbarOrigin)
         refreshCursor()
     }
+    func dragToolbar(by translation: CGSize) {
+        if toolbarDragOrigin == nil { toolbarDragOrigin = toolbar.frame.origin }
+        guard let toolbarDragOrigin else { return }
+        let origin = CGPoint(x: toolbarDragOrigin.x + translation.width, y: toolbarDragOrigin.y + translation.height)
+        toolbar.frame = CaptureGeometry.toolbarFrame(selection: selection, bounds: bounds.size, size: Self.toolbarSize,
+                                                      preferredOrigin: origin)
+        manualToolbarOrigin = toolbar.frame.origin
+    }
+    func endToolbarDrag() { toolbarDragOrigin = nil }
     func beginResize(_ corner: RectCorner) {
         beginResize(.corner(corner))
     }
@@ -138,6 +155,10 @@ final class InlineCaptureView: NSView {
         if hit === canvas { return canvas.cursor(at: canvasPoint) }
         if let textBox, let hit, hit === textBox || hit.isDescendant(of: textBox) { return nil }
         return .arrow
+    }
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount >= 2 { complete() }
+        else { super.mouseDown(with: event) }
     }
     override func mouseMoved(with event: NSEvent) {
         cursor(at: convert(event.locationInWindow, from: nil))?.set()
@@ -207,6 +228,17 @@ final class InlineCaptureView: NSView {
             onExport?(.copied(output))
         } catch { model.message = "美化失败：\(error.localizedDescription)"; return }
     }
+    func pin() {
+        guard !model.isSamplingColor, !saving, resizeSnapshot == nil, !canvas.isInteracting, let onPin else { return }
+        commitText()
+        guard let result = model.rendered() else { model.message = "无法生成截图，请重试。"; return }
+        do {
+            let output = try captureAppearance.render(result, pixelsPerPoint: pixelsPerPoint)
+            onPin(output, selection)
+            onFinish?()
+            onExport?(.pinned(output))
+        } catch { model.message = "美化失败：\(error.localizedDescription)"; return }
+    }
     func saveAs(using present: ((CGImage, @escaping (ScreenshotSaver.Outcome) -> Void) -> Void)? = nil) {
         guard !model.isSamplingColor, !saving, resizeSnapshot == nil, !canvas.isInteracting else { return }
         commitText()
@@ -254,7 +286,7 @@ final class InlineCaptureView: NSView {
     private func endText() {
         textBox?.removeFromSuperview(); textBox = nil; textView = nil
         model.showingText = false; model.textInput = ""; model.textPoint = nil
-        model.message = "拖动四角调整大小，边线移动选区 · 触碰标注即可拖动 · Enter 复制 · ⌘S 另存为"
+        model.message = "拖动四角调整大小，边线移动选区 · 触碰标注即可拖动 · 双击或 Enter 复制 · ⌘S 另存为"
         window?.makeFirstResponder(canvas)
     }
     deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
@@ -274,15 +306,51 @@ private final class CaptureTextView: NSTextView {
     }
 }
 
+final class CaptureToolbarDragView: NSView {
+    var onDrag: ((CGSize) -> Void)?
+    var onEnd: (() -> Void)?
+    private var dragStart: CGPoint?
+
+    override func mouseDown(with event: NSEvent) { dragStart = screenPoint(event) }
+    override func mouseDragged(with event: NSEvent) {
+        guard let dragStart else { return }
+        let point = screenPoint(event)
+        onDrag?(CGSize(width: point.x - dragStart.x, height: dragStart.y - point.y))
+    }
+    override func mouseUp(with event: NSEvent) {
+        dragStart = nil
+        onEnd?()
+    }
+    private func screenPoint(_ event: NSEvent) -> CGPoint {
+        window?.convertToScreen(CGRect(origin: event.locationInWindow, size: .zero)).origin ?? NSEvent.mouseLocation
+    }
+}
+
+private struct CaptureToolbarDragSurface: NSViewRepresentable {
+    let onDrag: (CGSize) -> Void
+    let onEnd: () -> Void
+    func makeNSView(context: Context) -> CaptureToolbarDragView {
+        let view = CaptureToolbarDragView()
+        view.onDrag = onDrag; view.onEnd = onEnd
+        return view
+    }
+    func updateNSView(_ view: CaptureToolbarDragView, context: Context) {
+        view.onDrag = onDrag; view.onEnd = onEnd
+    }
+}
+
 private struct CaptureToolbar: View {
     @ObservedObject var model: EditorModel
     let supportsScrolling: Bool
     let startScrolling: () -> Void
     let finish: () -> Void
     let save: () -> Void
+    let pin: () -> Void
     let cancel: () -> Void
     let reselect: () -> Void
     let commitText: () -> Void
+    let dragToolbar: (CGSize) -> Void
+    let endToolbarDrag: () -> Void
     private let tools: [MarkTool] = [.select, .rectangle, .ellipse, .arrow, .pen, .text, .mosaic]
     private let colors: [NSColor] = [.systemRed, .systemOrange, .systemYellow, .systemGreen, .systemBlue, .white, .black]
     var body: some View {
@@ -305,8 +373,9 @@ private struct CaptureToolbar: View {
                                   action: startScrolling)
                     .disabled(!supportsScrolling || !model.marks.isEmpty || model.showingText || model.isSamplingColor)
                 CaptureIconButton(kind: .close, title: "取消截图", help: "取消截图 · Esc", action: cancel)
+                CaptureIconButton(kind: .pin, title: "贴图", help: "将截图置顶挂在屏幕上", action: pin)
                 CaptureIconButton(kind: .save, title: "另存为", help: "另存为 · ⌘S", action: save)
-                CaptureIconButton(kind: .copy, title: "完成复制", help: "完成并复制到剪贴板 · Enter / ⌘C", primary: true, action: finish)
+                CaptureIconButton(kind: .copy, title: "完成复制", help: "完成并复制到剪贴板 · 双击画面 / Enter / ⌘C", primary: true, action: finish)
             }
             HStack(spacing: 8) {
                 HStack(spacing: 0) {
@@ -340,7 +409,13 @@ private struct CaptureToolbar: View {
                 Spacer(minLength: 8)
                 Text("\(model.image.width) × \(model.image.height) px").font(.system(size: 12, design: .monospaced)).fixedSize()
             }.foregroundStyle(Theme.secondary)
-        }.padding(12).frame(maxWidth: .infinity).background(.white, in: RoundedRectangle(cornerRadius: 11))
+        }.padding(12).frame(maxWidth: .infinity)
+            .background {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11).fill(.white)
+                    CaptureToolbarDragSurface(onDrag: dragToolbar, onEnd: endToolbarDrag)
+                }.clipShape(RoundedRectangle(cornerRadius: 11))
+            }
             .foregroundStyle(Theme.green).preferredColorScheme(.light)
     }
 }

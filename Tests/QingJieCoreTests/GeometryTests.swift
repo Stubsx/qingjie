@@ -38,6 +38,16 @@ final class GeometryTests: XCTestCase {
         XCTAssertEqual(above.maxY, bottomSelection.minY - 10)
         XCTAssertLessThanOrEqual(above.maxX, screen.width - 10)
     }
+    func testDraggedToolbarKeepsPreferredOriginAndStaysInsideScreen() {
+        let screen = CGSize(width: 1440, height: 900), toolbar = CGSize(width: 680, height: 106)
+        let selection = CGRect(origin: .zero, size: screen)
+        let moved = CaptureGeometry.toolbarFrame(selection: selection, bounds: screen, size: toolbar,
+                                                 preferredOrigin: CGPoint(x: 220, y: 180))
+        XCTAssertEqual(moved.origin, CGPoint(x: 220, y: 180))
+        let clamped = CaptureGeometry.toolbarFrame(selection: selection, bounds: screen, size: toolbar,
+                                                   preferredOrigin: CGPoint(x: -100, y: 1000))
+        XCTAssertEqual(clamped.origin, CGPoint(x: 10, y: screen.height - toolbar.height - 10))
+    }
     func testFullscreenAndTinySelectionKeepToolbarVisible() {
         for screen in [CGSize(width: 1024, height: 768), CGSize(width: 1440, height: 900), CGSize(width: 600, height: 400)] {
             for selection in [CGRect(origin: .zero, size: screen), CGRect(x: 1, y: 1, width: 3, height: 3),

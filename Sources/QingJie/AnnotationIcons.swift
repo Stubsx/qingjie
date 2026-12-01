@@ -2,7 +2,7 @@ import SwiftUI
 
 /// One 20-point drawing grid and stroke for every action in the capture toolbar.
 enum AnnotationIconKind {
-    case tool(MarkTool), undo, redo, eyedropper, close, save, scrolling, reselect, copy, confirm, pause, resume, advance, autoScroll
+    case tool(MarkTool), undo, redo, eyedropper, close, save, scrolling, reselect, copy, pin, confirm, pause, resume, advance, autoScroll
 }
 
 struct AnnotationIcon: View {
@@ -72,6 +72,10 @@ private struct AnnotationIconShape: Shape {
         case .copy:
             line([p(5, 13), p(3, 13), p(3, 3), p(13, 3), p(13, 5)])
             path.addRoundedRect(in: CGRect(x: 7, y: 7, width: 10, height: 10), cornerSize: CGSize(width: 1, height: 1))
+        case .pin:
+            line([p(6, 3), p(14, 3)])
+            line([p(7, 3), p(8, 10), p(4, 13), p(16, 13), p(12, 10), p(13, 3)])
+            line([p(10, 13), p(10, 18)])
         case .confirm:
             line([p(3, 10), p(8, 15), p(17, 5)])
         case .pause:

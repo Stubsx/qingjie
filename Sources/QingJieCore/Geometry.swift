@@ -3,10 +3,15 @@ import CoreGraphics
 
 public enum CaptureGeometry {
     /// Top-left display points. Prefer below, then above, then inside the selection.
-    public static func toolbarFrame(selection: CGRect, bounds: CGSize, size: CGSize) -> CGRect {
+    public static func toolbarFrame(selection: CGRect, bounds: CGSize, size: CGSize, preferredOrigin: CGPoint? = nil) -> CGRect {
         let margin: CGFloat = 10
         let width = min(size.width, max(1, bounds.width - margin * 2))
         let height = min(size.height, max(1, bounds.height - margin * 2))
+        if let preferredOrigin {
+            let x = min(max(margin, preferredOrigin.x), max(margin, bounds.width - width - margin))
+            let y = min(max(margin, preferredOrigin.y), max(margin, bounds.height - height - margin))
+            return CGRect(x: x, y: y, width: width, height: height)
+        }
         let x = min(max(margin, selection.maxX - width), max(margin, bounds.width - width - margin))
         let below = selection.maxY + margin
         let above = selection.minY - height - margin

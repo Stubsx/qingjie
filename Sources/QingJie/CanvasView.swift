@@ -49,6 +49,7 @@ final class AnnotationCanvas: NSView {
     /// 工作台里绘图工具用十字线；屏幕内标注（截屏后）整体用普通箭头。
     var crosshairForTools = true
     var onTextRequested: ((CGPoint) -> Void)?
+    var onDoubleClick: (() -> Void)?
     var onInteractionBegan: (() -> Void)?
     /// Inline capture owns hover cursors for both the canvas and the overlapping capture border.
     var onCursorUpdate: ((NSEvent) -> Void)?
@@ -56,6 +57,7 @@ final class AnnotationCanvas: NSView {
     var dragOrigin: CGPoint?
     var moveSnapshot: EditorSnapshot?
     var originalMark: Mark?
+    private var clickOnlyMarkID: UUID?
     private var resizeCorner: RectCorner?
     private var tracking: NSTrackingArea?
     var isInteracting: Bool { draft != nil || originalMark != nil }
@@ -143,6 +145,14 @@ final class AnnotationCanvas: NSView {
 
     override func mouseDown(with event: NSEvent) {
         guard !model.isSamplingColor else { return }
+        if event.clickCount >= 2, let onDoubleClick {
+            guard imageFrame.contains(convert(event.locationInWindow, from: nil)) else { return }
+            if let clickOnlyMarkID, model.marks.last?.id == clickOnlyMarkID { model.undo() }
+            self.clickOnlyMarkID = nil
+            onDoubleClick()
+            return
+        }
+        clickOnlyMarkID = nil
         onInteractionBegan?()
         window?.makeFirstResponder(self)
         let local = convert(event.locationInWindow, from: nil)
@@ -191,7 +201,13 @@ final class AnnotationCanvas: NSView {
         if isInteracting { mouseDragged(with: event) }
         if let draft {
             if draft.tool == .crop { model.crop(draft.rect) }
-            else if draft.tool == .pen || hypot(draft.end.x - draft.start.x, draft.end.y - draft.start.y) > 3 { model.add(draft) }
+            else {
+                let moved = hypot(draft.end.x - draft.start.x, draft.end.y - draft.start.y) > 3
+                if draft.tool == .pen || moved {
+                    model.add(draft)
+                    clickOnlyMarkID = onDoubleClick != nil && draft.tool == .pen && !moved ? draft.id : nil
+                }
+            }
         } else if let before = moveSnapshot, let original = originalMark,
                   let after = model.marks.first(where: { $0.id == original.id }),
                   after.start != original.start || after.end != original.end || after.points != original.points {

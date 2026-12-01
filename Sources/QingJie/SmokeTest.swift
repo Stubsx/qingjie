@@ -12,11 +12,14 @@ enum SmokeTest {
         try RecordingChecks.run()
         try checkShortcutRecorder()
         try checkInlineCaptureAndPermissionDrag()
+        try checkDoubleClickCompletion()
+        try checkInlinePinning()
         try checkSelectionToScrolling()
         try checkWindowSelection()
         try checkInAppWindowSelection()
         try checkBrowserContentSelection()
         try checkCaptureResizing()
+        try checkToolbarDragging()
         try checkCaptureEdgeDragging()
         try checkCaptureHoverCursors()
         try checkDirectAnnotationEditing()
@@ -462,6 +465,139 @@ enum SmokeTest {
         try require(Raster.png(inline.model.rendered()!) == expected, "屏幕内撤销重做保留马赛克箭头和文字成品")
     }
 
+    @MainActor private static func checkDoubleClickCompletion() throws {
+        let base = DemoImage.make(), rect = CGRect(x: 40, y: 35, width: 320, height: 220)
+        let crop = base.cropping(to: CGRect(x: 80, y: 70, width: 640, height: 440))!
+        let inline = InlineCaptureView(screenshot: base, crop: crop, selection: rect, size: CGSize(width: 1000, height: 700))
+        let host = NSWindow(contentRect: CGRect(origin: .zero, size: inline.frame.size), styleMask: .borderless, backing: .buffered, defer: true)
+        host.isReleasedWhenClosed = false; host.contentView = inline
+        defer { host.contentView = nil; host.close() }
+        inline.layout()
+        inline.model.add(Mark(tool: .rectangle, start: CGPoint(x: 40, y: 40), end: CGPoint(x: 100, y: 100), color: .red, width: 4))
+        inline.model.tool = .pen
+        let expected = Raster.png(inline.model.rendered()!)!
+        var completions = 0, exported: Data?
+        inline.onFinish = { completions += 1 }
+        inline.onExport = { if case .copied(let image) = $0 { exported = Raster.png(image) } }
+        func mouse(_ type: NSEvent.EventType, clickCount: Int) -> NSEvent {
+            let point = CGPoint(x: inline.canvas.bounds.midX, y: inline.canvas.bounds.midY)
+            return NSEvent.mouseEvent(with: type, location: inline.canvas.convert(point, to: nil), modifierFlags: [], timestamp: 0,
+                                      windowNumber: host.windowNumber, context: nil, eventNumber: 0, clickCount: clickCount, pressure: 0)!
+        }
+        inline.canvas.mouseDown(with: mouse(.leftMouseDown, clickCount: 1))
+        inline.canvas.mouseUp(with: mouse(.leftMouseUp, clickCount: 1))
+        try require(completions == 0 && exported == nil && inline.model.marks.count == 2,
+                    "画笔下单击保持标注状态，不提前完成截图")
+        inline.canvas.mouseDown(with: mouse(.leftMouseDown, clickCount: 2))
+        try require(completions == 1 && NSPasteboard.general.data(forType: .png) == expected && exported == expected
+                    && inline.model.marks.count == 1 && !inline.canvas.isInteracting,
+                    "选区内双击左键完成截图，复制已有标注且不留下额外笔画")
+
+        let outside = InlineCaptureView(screenshot: base, crop: crop, selection: rect, size: CGSize(width: 1000, height: 700))
+        host.contentView = outside; outside.layout()
+        let outsideExpected = Raster.png(outside.model.rendered()!)!
+        var outsideCompletions = 0
+        outside.onFinish = { outsideCompletions += 1 }
+        let backgroundPoint = CGPoint(x: 700, y: 600)
+        func backgroundMouse(clickCount: Int) -> NSEvent {
+            NSEvent.mouseEvent(with: .leftMouseDown, location: outside.convert(backgroundPoint, to: nil), modifierFlags: [], timestamp: 0,
+                               windowNumber: host.windowNumber, context: nil, eventNumber: 0, clickCount: clickCount, pressure: 0)!
+        }
+        try require(outside.hitTest(outside.convert(backgroundPoint, to: outside.superview)) === outside,
+                    "选区外暗色背景由截图容器接收鼠标事件")
+        outside.mouseDown(with: backgroundMouse(clickCount: 1))
+        try require(outsideCompletions == 0, "选区外单击不会提前完成截图")
+        outside.mouseDown(with: backgroundMouse(clickCount: 2))
+        try require(outsideCompletions == 1 && NSPasteboard.general.data(forType: .png) == outsideExpected,
+                    "选区外双击左键同样完成并复制当前截图")
+    }
+
+    @MainActor private static func checkInlinePinning() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("QingJie-pin-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = AppState(historyDirectory: root.appendingPathComponent("History"))
+        let base = DemoImage.make(), rect = CGRect(x: 20, y: 30, width: 280, height: 200)
+        let crop = base.cropping(to: CGRect(x: 40, y: 60, width: 560, height: 400))!
+        let appearance = ScreenshotAppearance(roundedCorners: true, shadow: true)
+        let inline = InlineCaptureView(screenshot: base, crop: crop, selection: rect,
+                                       size: CGSize(width: 1000, height: 700), appearance: appearance)
+        inline.model.add(Mark(tool: .arrow, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 180, y: 120), color: .red, width: 5))
+        let expected = try appearance.render(inline.model.rendered()!, pixelsPerPoint: CGFloat(base.width) / 1000)
+        let expectedPNG = Raster.png(expected)!
+        let clipboardChange = NSPasteboard.general.changeCount
+        var finished = false, pinnedBeforeFinish = false, recordedAfterFinish = false
+        var pinnedRect: CGRect?, pinnedData: Data?
+        inline.onPin = { image, selection in
+            pinnedBeforeFinish = !finished; pinnedRect = selection; pinnedData = Raster.png(image)
+        }
+        inline.onFinish = { finished = true }
+        inline.onExport = { recordedAfterFinish = finished; state.remember($0) }
+        inline.pin()
+        let historyData = try state.history.first.map { try Data(contentsOf: $0.url) }
+        try require(finished && pinnedBeforeFinish && recordedAfterFinish && pinnedRect == rect && pinnedData == expectedPNG,
+                    "截图贴图先交付原选区成品，再关闭选区并记录完成状态")
+        try require(NSPasteboard.general.changeCount == clipboardChange && historyData == expectedPNG
+                    && AppState(historyDirectory: state.historyDirectory).history.count == 1,
+                    "贴图保留标注圆角阴影并持久保存最近截图，不修改剪贴板")
+
+        guard let screen = NSScreen.main else { throw Failure(description: "贴图测试缺少主显示器") }
+        let scale = screen.backingScaleFactor, visible = screen.visibleFrame
+        let size = CGSize(width: CGFloat(expected.width) / scale, height: CGFloat(expected.height) / scale)
+        let selection = CGRect(x: visible.midX - size.width / 2, y: visible.midY - size.height / 2, width: size.width, height: size.height)
+        let controller = AppDelegate()
+        controller.pin(expected, at: selection)
+        defer { controller.pins.forEach { $0.close() } }
+        guard let panel = controller.pins.last, let pinnedView = panel.contentView as? PinnedImageView else {
+            throw Failure(description: "贴图面板未创建")
+        }
+        pinnedView.layout()
+        func near(_ a: CGFloat, _ b: CGFloat, tolerance: CGFloat = 0.001) -> Bool { abs(a - b) <= tolerance }
+        try require(near(panel.frame.midX, selection.midX, tolerance: 0.51) && near(panel.frame.midY, selection.midY, tolerance: 0.51)
+                    && near(panel.frame.width, size.width) && near(panel.frame.height, size.height),
+                    "贴图按 Retina 点尺寸显示在原选区位置")
+        try require(panel.level == .floating && !panel.hidesOnDeactivate && panel.collectionBehavior.contains(.canJoinAllSpaces),
+                    "贴图保持置顶并跨桌面空间显示")
+        try require(!panel.isOpaque && panel.backgroundColor == .clear && panel.hasShadow && pinnedView.imageFrameStyle == .none,
+                    "圆角贴图使用透明窗口背景和轻量阴影，不叠加矩形图片边框")
+        try require(pinnedView.cursor(at: CGPoint(x: 2, y: 2)) == RectCorner.topLeft.cursor
+                    && pinnedView.cursor(at: CGPoint(x: pinnedView.bounds.maxX - 2, y: pinnedView.bounds.midY)) == .resizeLeftRight
+                    && pinnedView.cursor(at: CGPoint(x: pinnedView.bounds.midX, y: 2)) == .resizeUpDown
+                    && pinnedView.cursor(at: CGPoint(x: pinnedView.bounds.midX, y: pinnedView.bounds.midY)) == .arrow,
+                    "贴图四角和边缘显示对应缩放光标，内部保持箭头")
+        func mouse(_ type: NSEvent.EventType, _ point: CGPoint) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: pinnedView.convert(point, to: nil), modifierFlags: [], timestamp: 0,
+                               windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!
+        }
+        let center = CGPoint(x: pinnedView.bounds.midX, y: pinnedView.bounds.midY)
+        pinnedView.mouseMoved(with: mouse(.mouseMoved, center))
+        let closePoint = CGPoint(x: pinnedView.closeButton.frame.midX, y: pinnedView.closeButton.frame.midY)
+        try require(!pinnedView.closeButton.isHidden && pinnedView.closeButton.toolTip == "关闭贴图"
+                    && pinnedView.cursor(at: closePoint) == .pointingHand && closePoint.y < 40
+                    && closePoint.x > pinnedView.bounds.maxX - 40,
+                    "悬停贴图右上角显示带提示的关闭按钮和手型光标")
+        pinnedView.mouseExited(with: mouse(.mouseMoved, CGPoint(x: -10, y: -10)))
+        try require(pinnedView.closeButton.isHidden, "离开贴图后隐藏关闭按钮")
+
+        let before = panel.frame, right = CGPoint(x: pinnedView.bounds.maxX - 2, y: pinnedView.bounds.midY)
+        let dragged = CGPoint(x: right.x + 40, y: right.y)
+        pinnedView.mouseDown(with: mouse(.leftMouseDown, right))
+        pinnedView.mouseDragged(with: mouse(.leftMouseDragged, dragged))
+        pinnedView.mouseUp(with: mouse(.leftMouseUp, dragged))
+        try require(near(panel.frame.minX, before.minX, tolerance: 0.51)
+                    && near(panel.frame.width, before.width + 40, tolerance: 0.51)
+                    && near(panel.frame.width / panel.frame.height, before.width / before.height, tolerance: 0.01),
+                    "拖动贴图右边缘可等比缩放并保持左侧位置")
+        pinnedView.mouseMoved(with: mouse(.mouseMoved, CGPoint(x: pinnedView.bounds.midX, y: pinnedView.bounds.midY)))
+        NSApp.sendAction(pinnedView.closeButton.action!, to: pinnedView.closeButton.target, from: pinnedView.closeButton)
+        try require(!panel.isVisible, "悬停关闭按钮可直接关闭贴图")
+        let edge = CGRect(x: visible.maxX - 5, y: visible.maxY - 5, width: 10, height: 10)
+        controller.pin(expected, at: edge)
+        let clamped = controller.pins.last!.frame
+        try require(clamped.minX >= visible.minX && clamped.minY >= visible.minY
+                    && clamped.maxX <= visible.maxX && clamped.maxY <= visible.maxY,
+                    "屏幕边缘的贴图自动保持在可见区域内")
+    }
+
     @MainActor private static func checkCaptureResizing() throws {
         let base = DemoImage.make(), size = CGSize(width: CGFloat(base.width) / 2, height: CGFloat(base.height) / 2)
         let rect = CGRect(x: 100, y: 80, width: 300, height: 200)
@@ -501,6 +637,40 @@ enum SmokeTest {
         inline.complete(to: pasteboard)
         let exported = pasteboard.data(forType: .png).flatMap { NSBitmapImageRep(data: $0) }
         try require(exported?.pixelsWide == 700 && exported?.pixelsHigh == 500, "调整选区后复制按新像素范围导出")
+    }
+
+    @MainActor private static func checkToolbarDragging() throws {
+        let image = DemoImage.make(), size = CGSize(width: 1000, height: 700)
+        let inline = InlineCaptureView(screenshot: image, crop: image, selection: CGRect(origin: .zero, size: size), size: size)
+        let host = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: true)
+        host.isReleasedWhenClosed = false; host.contentView = inline
+        defer { host.contentView = nil; host.close() }
+        inline.layoutSubtreeIfNeeded(); inline.toolbar.layoutSubtreeIfNeeded()
+        func dragSurface(in view: NSView) -> CaptureToolbarDragView? {
+            if let surface = view as? CaptureToolbarDragView { return surface }
+            return view.subviews.lazy.compactMap(dragSurface(in:)).first
+        }
+        guard let surface = dragSurface(in: inline.toolbar) else { throw Failure(description: "工具栏空白拖动区域未创建") }
+        func hit(_ point: CGPoint) -> NSView? {
+            inline.toolbar.hitTest(inline.toolbar.convert(point, to: inline.toolbar.superview))
+        }
+        try require(hit(CGPoint(x: 390, y: 126)) === surface, "工具栏空白区域接收拖动")
+        try require(hit(CGPoint(x: 750, y: 30)) != surface, "工具栏操作按钮不触发空白区域拖动")
+        func event(_ type: NSEvent.EventType, _ point: CGPoint) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0,
+                              windowNumber: host.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!
+        }
+        let initial = inline.toolbar.frame
+        surface.mouseDown(with: event(.leftMouseDown, CGPoint(x: 400, y: 300)))
+        surface.mouseDragged(with: event(.leftMouseDragged, CGPoint(x: 220, y: 520)))
+        surface.mouseUp(with: event(.leftMouseUp, CGPoint(x: 220, y: 520)))
+        let moved = inline.toolbar.frame
+        try require(moved.origin == CGPoint(x: initial.minX - 180, y: initial.minY - 220), "按住工具栏空白区域即可拖动到指定位置")
+        inline.layout()
+        try require(inline.toolbar.frame == moved, "重新布局后保留手动摆放的工具栏位置")
+        inline.dragToolbar(by: CGSize(width: 5000, height: 5000))
+        inline.endToolbarDrag()
+        try require(inline.toolbar.frame.maxX == 990 && inline.toolbar.frame.maxY == 690, "工具栏拖出屏幕时保持在可见边界内")
     }
 
     @MainActor private static func checkCaptureEdgeDragging() throws {

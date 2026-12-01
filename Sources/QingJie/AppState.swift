@@ -73,6 +73,7 @@ final class AppState: ObservableObject {
     func remember(_ output: ScreenshotOutput) {
         switch output {
         case .copied(let image): remember(image)
+        case .pinned(let image): remember(image)
         case .copiedPNG(let url):
             do { try rememberFile(url) }
             catch { notice = "截图已复制，但最近记录保存失败：\(error.localizedDescription)" }

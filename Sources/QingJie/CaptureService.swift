@@ -51,6 +51,7 @@ enum CaptureMode { case region, fullscreen }
     }
     var onPermissionChange: (() -> Void)?
     var onExport: ((ScreenshotOutput) -> Void)?
+    var onPin: ((CGImage, CGRect) -> Void)?
 
     func selectForRecording(service: RecordingService, _ completion: @escaping (RecordingTarget?) -> Void) {
         guard !busy else { completion(nil); return }
@@ -243,6 +244,11 @@ enum CaptureMode { case region, fullscreen }
                 }
                 inline.onFinish = { [weak self] in self?.endCapture(completed: true) }
                 inline.onExport = { [weak self] in self?.onExport?($0) }
+                inline.onPin = { [weak self] image, rect in
+                    let frame = CGRect(x: screen.frame.minX + rect.minX, y: screen.frame.maxY - rect.maxY,
+                                       width: rect.width, height: rect.height)
+                    self?.onPin?(image, frame)
+                }
                 inline.onSavePanelChange = inline.model.onSamplingChange
                 inline.onCancel = { [weak self] in self?.endCapture(completed: false) }
                 inline.onReselect = { [weak self] in self?.presentOverlays(frames, windowTargets: windowTargets, scrolling: scrolling) }

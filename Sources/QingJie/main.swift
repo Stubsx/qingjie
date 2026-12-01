@@ -58,6 +58,7 @@ import QingJieCore
         state.requestPermission = { [weak self] in self?.captureService.showPermissionHelp() }
         captureService.onPermissionChange = { [weak self] in self?.state.hasPermission = CGPreflightScreenCaptureAccess() }
         captureService.onExport = { [weak self] in self?.state.remember($0) }
+        captureService.onPin = { [weak self] image, frame in self?.pin(image, at: frame) }
         recordingService.selectTarget = { [weak self] completion in
             guard let self else { return }
             captureService.selectForRecording(service: recordingService, completion)
@@ -155,17 +156,35 @@ import QingJieCore
         window.delegate = self; window.minSize = NSSize(width: 980, height: 680)
         editors.append(window); window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
     }
-    func pin(_ image: CGImage) {
-        let screen = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1200, height: 800)
-        let scale = min(0.55, screen.width * 0.65 / CGFloat(image.width), screen.height * 0.7 / CGFloat(image.height))
-        let size = NSSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
+    func pin(_ image: CGImage, at selection: CGRect? = nil) {
+        let targetScreen = selection.flatMap { frame in
+            NSScreen.screens.first(where: { $0.frame.intersects(frame) })
+        } ?? NSScreen.main
+        let visible = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
+        let size: NSSize
+        var origin: CGPoint?
+        if let selection {
+            let pixelsPerPoint = targetScreen?.backingScaleFactor ?? 1
+            let natural = CGSize(width: CGFloat(image.width) / pixelsPerPoint, height: CGFloat(image.height) / pixelsPerPoint)
+            let scale = min(1, max(1, visible.width - 20) / natural.width, max(1, visible.height - 20) / natural.height)
+            size = NSSize(width: natural.width * scale, height: natural.height * scale)
+            let preferred = CGPoint(x: selection.midX - size.width / 2, y: selection.midY - size.height / 2)
+            origin = CGPoint(x: min(max(visible.minX, preferred.x), max(visible.minX, visible.maxX - size.width)),
+                             y: min(max(visible.minY, preferred.y), max(visible.minY, visible.maxY - size.height)))
+        } else {
+            let scale = min(0.55, visible.width * 0.65 / CGFloat(image.width), visible.height * 0.7 / CGFloat(image.height))
+            size = NSSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
+        }
         let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless, .resizable, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false; panel.level = .floating; panel.hidesOnDeactivate = false
+        panel.isOpaque = false; panel.backgroundColor = .clear
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]; panel.isMovableByWindowBackground = true
         panel.hasShadow = true; panel.delegate = self; panel.aspectRatio = size; panel.minSize = NSSize(width: 80, height: max(40, size.height / size.width * 80))
-        let view = PinnedImageView(); view.image = NSImage(cgImage: image, size: size); view.imageScaling = .scaleProportionallyUpOrDown
-        view.toolTip = "拖动移动 · 双击关闭 · 右键查看更多"
-        panel.contentView = view; panel.center(); pins.append(panel); panel.orderFrontRegardless()
+        let view = PinnedImageView(frame: .zero); view.image = NSImage(cgImage: image, size: size); view.imageScaling = .scaleProportionallyUpOrDown
+        view.toolTip = "拖动移动 · 边缘缩放 · 双击关闭 · 右键查看更多"
+        panel.contentView = view
+        if let origin { panel.setFrameOrigin(origin) } else { panel.center() }
+        pins.append(panel); panel.orderFrontRegardless()
     }
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
@@ -219,9 +238,124 @@ import QingJieCore
 }
 
 final class PinnedImageView: NSImageView {
+    private(set) var closeButton: NSButton!
+    private var pointerTracking: NSTrackingArea?
+    private var resizingHandle: RectResizeHandle?
+    private var resizeStartFrame: CGRect?
+    private var resizeStartPoint: CGPoint?
+    override var isFlipped: Bool { true }
     override var mouseDownCanMoveWindow: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        imageFrameStyle = .none; wantsLayer = true; layer?.backgroundColor = NSColor.clear.cgColor
+        let icon = NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭贴图")
+        closeButton = NSButton(image: icon!, target: self, action: #selector(closePin))
+        closeButton.isBordered = false; closeButton.imagePosition = .imageOnly; closeButton.contentTintColor = .white
+        closeButton.wantsLayer = true; closeButton.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.72).cgColor
+        closeButton.layer?.cornerRadius = 12; closeButton.toolTip = "关闭贴图"; closeButton.isHidden = true
+        closeButton.setAccessibilityLabel("关闭贴图"); addSubview(closeButton)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+    override func layout() {
+        super.layout()
+        closeButton.frame = CGRect(x: bounds.width - 36, y: 12, width: 24, height: 24)
+    }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let pointerTracking { removeTrackingArea(pointerTracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.activeAlways, .inVisibleRect, .mouseMoved, .mouseEnteredAndExited], owner: self)
+        addTrackingArea(area); pointerTracking = area
+    }
+    func resizeHandle(at point: CGPoint) -> RectResizeHandle? {
+        guard bounds.contains(point) else { return nil }
+        return InteractionGeometry.resizeHandle(at: point, rect: bounds, cornerRadius: 10, edgeRadius: 6)
+    }
+    private func cursor(for handle: RectResizeHandle) -> NSCursor {
+        switch handle {
+        case .corner(let corner): return corner.cursor
+        case .edge(let edge):
+            switch edge {
+            case .top, .bottom: return .resizeUpDown
+            case .left, .right: return .resizeLeftRight
+            }
+        }
+    }
+    func cursor(at point: CGPoint) -> NSCursor {
+        if !closeButton.isHidden, closeButton.frame.contains(point) { return .pointingHand }
+        return resizeHandle(at: point).map { cursor(for: $0) } ?? .arrow
+    }
+    private func updateHover(at point: CGPoint) {
+        guard resizingHandle == nil else { return }
+        closeButton.isHidden = !bounds.contains(point)
+        cursor(at: point).set()
+    }
+    override func mouseEntered(with event: NSEvent) { updateHover(at: convert(event.locationInWindow, from: nil)) }
+    override func mouseMoved(with event: NSEvent) { updateHover(at: convert(event.locationInWindow, from: nil)) }
+    override func mouseExited(with event: NSEvent) {
+        guard resizingHandle == nil else { return }
+        closeButton.isHidden = true; NSCursor.arrow.set()
+    }
     override func mouseDown(with event: NSEvent) {
-        if event.clickCount == 2 { window?.close() } else { window?.performDrag(with: event) }
+        if event.clickCount == 2 { window?.close(); return }
+        let point = convert(event.locationInWindow, from: nil)
+        if let handle = resizeHandle(at: point), let frame = window?.frame {
+            resizingHandle = handle; resizeStartFrame = frame; resizeStartPoint = screenPoint(event)
+            closeButton.isHidden = true; cursor(for: handle).set(); return
+        }
+        window?.performDrag(with: event)
+    }
+    override func mouseDragged(with event: NSEvent) {
+        guard let resizingHandle, let resizeStartFrame, let resizeStartPoint else { return }
+        let point = screenPoint(event)
+        let delta = CGSize(width: point.x - resizeStartPoint.x, height: point.y - resizeStartPoint.y)
+        window?.setFrame(resizedFrame(resizeStartFrame, handle: resizingHandle, delta: delta), display: true)
+        cursor(for: resizingHandle).set()
+    }
+    override func mouseUp(with event: NSEvent) {
+        guard resizingHandle != nil else { return }
+        mouseDragged(with: event)
+        resizingHandle = nil; resizeStartFrame = nil; resizeStartPoint = nil
+        updateHover(at: convert(event.locationInWindow, from: nil))
+    }
+    private func screenPoint(_ event: NSEvent) -> CGPoint {
+        window?.convertToScreen(CGRect(origin: event.locationInWindow, size: .zero)).origin ?? NSEvent.mouseLocation
+    }
+    private func resizedFrame(_ start: CGRect, handle: RectResizeHandle, delta: CGSize) -> CGRect {
+        let ratio = start.width / start.height, minimum = window?.minSize ?? CGSize(width: 80, height: 40)
+        func clamp(_ size: CGSize) -> CGSize {
+            let scale = max(1, minimum.width / size.width, minimum.height / size.height)
+            return CGSize(width: size.width * scale, height: size.height * scale)
+        }
+        switch handle {
+        case .corner(let corner):
+            let horizontal = corner == .topLeft || corner == .bottomLeft ? start.width - delta.width : start.width + delta.width
+            let vertical = corner == .topLeft || corner == .topRight ? start.height + delta.height : start.height - delta.height
+            let width = max(1, horizontal), height = max(1, vertical)
+            let useWidth = abs(delta.width) / start.width >= abs(delta.height) / start.height
+            let size = clamp(useWidth ? CGSize(width: width, height: width / ratio) : CGSize(width: height * ratio, height: height))
+            let origin: CGPoint
+            switch corner {
+            case .topLeft: origin = CGPoint(x: start.maxX - size.width, y: start.minY)
+            case .topRight: origin = CGPoint(x: start.minX, y: start.minY)
+            case .bottomLeft: origin = CGPoint(x: start.maxX - size.width, y: start.maxY - size.height)
+            case .bottomRight: origin = CGPoint(x: start.minX, y: start.maxY - size.height)
+            }
+            return CGRect(origin: origin, size: size)
+        case .edge(let edge):
+            switch edge {
+            case .left, .right:
+                let width = max(1, edge == .left ? start.width - delta.width : start.width + delta.width)
+                let size = clamp(CGSize(width: width, height: width / ratio))
+                let x = edge == .left ? start.maxX - size.width : start.minX
+                return CGRect(x: x, y: start.midY - size.height / 2, width: size.width, height: size.height)
+            case .top, .bottom:
+                let height = max(1, edge == .top ? start.height + delta.height : start.height - delta.height)
+                let size = clamp(CGSize(width: height * ratio, height: height))
+                let y = edge == .top ? start.maxY - size.height : start.minY
+                return CGRect(x: start.midX - size.width / 2, y: y, width: size.width, height: size.height)
+            }
+        }
     }
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = NSMenu()
